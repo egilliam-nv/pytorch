@@ -531,6 +531,34 @@ instantiate_device_type_tests(TestCuDNNPythonSDPA, globals(), only_for="cuda")
 
 _VENDORED = "torch._vendor.cudnn_frontend"
 
+def _installed_frontend_available() -> bool:
+    try:
+        _cudnn._check_frontend_version(_cudnn._INSTALLED_MODULE_PATH)
+    except (ModuleNotFoundError, _cudnn._FrontendVersionError):
+        return False
+    return True
+
+
+# Prepended to a fresh interpreter's script: any import of the cudnn package not
+# already loaded fails.
+_REFUSE_CUDNN = """
+import sys
+class _RefuseCudnn:
+    def find_spec(self, name, path=None, target=None):
+        if name == "cudnn" or name.startswith("cudnn."):
+            raise ImportError("the vendored copy imported the cudnn package: " + name)
+sys.meta_path.insert(0, _RefuseCudnn())
+"""
+
+# Prepended to a fresh interpreter's script: package metadata reports this
+# nvidia-cutlass-dsl version and cutlass looks installed, without importing it.
+_FAKE_CUTEDSL = """
+import importlib.metadata, importlib.util
+_version, _find_spec = importlib.metadata.version, importlib.util.find_spec
+importlib.metadata.version = lambda dist: "%s" if dist == "nvidia-cutlass-dsl" else _version(dist)
+importlib.util.find_spec = lambda name, *a, **k: object() if name == "cutlass" else _find_spec(name, *a, **k)
+"""
+
 
 @unittest.skipUnless(
     _cudnn._find(_cudnn._VENDORED_MODULE_PATH),
@@ -543,41 +571,86 @@ class TestVendoredCuDNNPythonSDPA(TestCase):
         self.assertEqual(_cudnn._default_module_path(), _cudnn._VENDORED_MODULE_PATH)
         self.assertTrue(attention.is_cudnn_sdp_python_available())
 
-    def test_vendored_copy_is_independent_of_an_installed_frontend(self):
-        # Run in a fresh interpreter: the copy must load, serve and register its
-        # ops without importing the cudnn package, and alongside it when one is
-        # installed (its own op namespace, nanobind domain and caches).
+    def _serve_in_fresh_interpreter(self, preamble, env=None):
+        # The copy must load, serve and register its ops without importing the
+        # cudnn package: _REFUSE turns any new import of it into an error.
         if not PLATFORM_SUPPORTS_CUDNN_ATTENTION:
             raise unittest.SkipTest(_NO_CUDNN_ATTENTION)
-        script = f"""
-import importlib.util, json, sys
+        script = (
+            preamble
+            + _REFUSE_CUDNN
+            + f"""
+import json, warnings
 import torch, torch.nn.functional as F
 from torch.nn.attention import enable_cudnn_sdp_python, sdpa_kernel, SDPBackend
 import {_VENDORED}.torch as vendored
-installed = importlib.util.find_spec("cudnn") is not None
-assert "cudnn" not in sys.modules
-if installed:
-    import cudnn, cudnn.torch  # loads next to the vendored copy
-enable_cudnn_sdp_python(True)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    enable_cudnn_sdp_python(True, provider="vendored")
 torch.manual_seed(0)
 q, k, v = (torch.randn(*{list(_SHAPE)}, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
 with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
     out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
 out.sum().backward()
 ref = F.scaled_dot_product_attention(*(t.detach().float() for t in (q, k, v)), is_causal=True)
-print(json.dumps({{"installed": installed, "calls": dict(vendored.calls),
+installed = sys.modules.get("cudnn.torch")
+print(json.dumps({{"calls": dict(vendored.calls),
+                   "installed_calls": dict(installed.calls) if installed else None,
+                   "warnings": [str(w.message) for w in caught],
                    "err": (out.float() - ref).abs().max().item(),
                    "grad": all(t.grad is not None and t.grad.isfinite().all().item() for t in (q, k, v))}}))
 """
+        )
         out = subprocess.check_output(
-            [sys.executable, "-c", script], text=True, stderr=subprocess.STDOUT
+            [sys.executable, "-c", script], text=True, stderr=subprocess.STDOUT, env=env
         )
         result = json.loads(out.strip().splitlines()[-1])
         self.assertEqual(result["calls"].get("fwd"), 1)
         self.assertEqual(result["calls"].get("bwd"), 1)
         self.assertLess(result["err"], 2e-2)
         self.assertTrue(result["grad"])
+        return result
 
+    def test_vendored_copy_serves_without_the_cudnn_package(self):
+        self._serve_in_fresh_interpreter("")
+
+    def test_vendored_copy_serves_next_to_an_installed_frontend(self):
+        # The installed frontend loads first; after that no new cudnn module may
+        # be imported, and its provider must not serve.
+        if importlib.util.find_spec("cudnn") is None:
+            raise unittest.SkipTest("nvidia-cudnn-frontend is not installed")
+        result = self._serve_in_fresh_interpreter("import cudnn, cudnn.torch\n")
+        self.assertEqual(result["installed_calls"].get("fwd"), 0)
+        self.assertEqual(result["installed_calls"].get("bwd"), 0)
+
+    def test_untested_cutedsl_falls_back_to_the_backend_engines(self):
+        # A CuTe DSL outside the range the vendored frontend was tested with
+        # reads as absent: enabling warns, FROST declines, the backend serves.
+        result = self._serve_in_fresh_interpreter(_FAKE_CUTEDSL % "99.0.0")
+        self.assertTrue(
+            any("were tested with" in w and "99.0.0" in w for w in result["warnings"]),
+            result["warnings"],
+        )
+        frost = importlib.import_module(_VENDORED + ".frost")
+        floor, newest = frost.cutedsl_tested_range()
+        self.assertTrue(any(f"{floor} to {newest}.x" in w for w in result["warnings"]))
+
+    def test_provider_selects_the_vendored_or_installed_copy(self):
+        with self.assertRaisesRegex(ValueError, "provider must be one of"):
+            attention.enable_cudnn_sdp_python(True, provider="pip")
+        self.assertTrue(attention.is_cudnn_sdp_python_available(provider="vendored"))
+        try:
+            attention.enable_cudnn_sdp_python(True, provider="vendored")
+            self.assertEqual(_cudnn._ACTIVE_MODULE_PATH, _cudnn._VENDORED_MODULE_PATH)
+            if _installed_frontend_available():
+                # Asking for the other provider while one is on switches to it.
+                attention.enable_cudnn_sdp_python(True, provider="installed")
+                self.assertEqual(
+                    _cudnn._ACTIVE_MODULE_PATH, _cudnn._INSTALLED_MODULE_PATH
+                )
+        finally:
+            attention.enable_cudnn_sdp_python(False)
+        self.assertFalse(attention.cudnn_sdp_python_enabled())
 
 if __name__ == "__main__":
     run_tests()

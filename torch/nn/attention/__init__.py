@@ -199,18 +199,19 @@ restore_flash_attention_impl.__module__ = __name__
 from . import _cudnn, _fa3, _fa4
 
 
-def is_cudnn_sdp_python_available() -> bool:
+def is_cudnn_sdp_python_available(provider: str | None = None) -> bool:
     r"""
     .. warning:: This API is beta and subject to change.
 
-    Returns whether ``nvidia-cudnn-frontend``'s ``cudnn.torch`` module can be
-    found. It imports the ``cudnn`` package to look, but not ``cudnn.torch``,
-    and does not check the version: :func:`enable_cudnn_sdp_python` still
-    raises if the installed package is older than it requires. An installed
-    ``cudnn`` package that fails to import is reported as unavailable;
+    Returns whether the cuDNN frontend's SDPA provider that
+    :func:`enable_cudnn_sdp_python` would use with the same ``provider`` can be
+    found. It imports the provider's package to look, but not the provider
+    itself, and does not check the version: :func:`enable_cudnn_sdp_python`
+    still raises if an installed ``nvidia-cudnn-frontend`` is older than it
+    requires. A package that fails to import is reported as unavailable;
     :func:`enable_cudnn_sdp_python` raises the underlying error.
     """
-    return _cudnn.is_available()
+    return _cudnn.is_available(provider)
 
 
 def cudnn_sdp_python_enabled() -> bool:
@@ -228,7 +229,7 @@ def cudnn_sdp_python_enabled() -> bool:
     return _cudnn.is_enabled()
 
 
-def enable_cudnn_sdp_python(enabled: bool) -> None:
+def enable_cudnn_sdp_python(enabled: bool, *, provider: str | None = None) -> None:
     r"""
     .. warning:: This API is beta and subject to change.
 
@@ -239,6 +240,16 @@ def enable_cudnn_sdp_python(enabled: bool) -> None:
     otherwise enabling requires ``nvidia-cudnn-frontend>=1.32.3``. The provider
     module is imported on the first enable and not before;
     :func:`is_cudnn_sdp_python_available` imports only its package.
+
+    ``provider`` picks the provider instead: ``"vendored"`` for the copy built
+    into torch, ``"installed"`` for an installed ``nvidia-cudnn-frontend`` (for
+    example one newer than the vendored copy). Enabling with a different
+    provider while one is on switches to it.
+
+    The vendored copy's FROST kernels need the CuTe DSL (``nvidia-cutlass-dsl``),
+    which torch does not install. They run only with a DSL version the vendored
+    frontend was tested with; otherwise enabling warns and the cuDNN backend
+    engines serve.
 
     This chooses an *implementation*, so it is orthogonal to
     :func:`torch.backends.cuda.enable_cudnn_sdp`, which chooses whether the
@@ -259,6 +270,6 @@ def enable_cudnn_sdp_python(enabled: bool) -> None:
     if not isinstance(enabled, bool):
         raise TypeError(f"enabled must be a bool, got {type(enabled).__name__}")
     if enabled:
-        _cudnn.enable()
+        _cudnn.enable(provider)
     else:
         _cudnn.disable()

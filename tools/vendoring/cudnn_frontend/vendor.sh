@@ -74,4 +74,15 @@ else
     mkdir -p "$(dirname "$DEST")"
     cp -r "$RENDERED" "$DEST"
     echo "vendored $(find "$DEST" -name '*.py' | wc -l) modules from third_party/cudnn_frontend at $COMMIT"
+    # The copy's FROST kernels run only with a CuTe DSL in this range (the
+    # frontend's floor and the newest version its release was tested with);
+    # torch/nn/attention/_cudnn.py reads it from the copy at run time.
+    BUFFERS="$DEST/frost/buffers.py" "$PYTHON" - <<'PY'
+import ast, os, pathlib
+src = pathlib.Path(os.environ["BUFFERS"]).read_text()
+values = {t.id: ast.literal_eval(n.value) for n in ast.parse(src).body if isinstance(n, ast.Assign) for t in n.targets
+          if isinstance(t, ast.Name) and t.id in ("CUTEDSL_MIN_VERSION", "CUTEDSL_TESTED_VERSION")}
+print("tested CuTe DSL range: nvidia-cutlass-dsl", ".".join(map(str, values["CUTEDSL_MIN_VERSION"])), "to",
+      ".".join(map(str, values["CUTEDSL_TESTED_VERSION"])) + ".x")
+PY
 fi

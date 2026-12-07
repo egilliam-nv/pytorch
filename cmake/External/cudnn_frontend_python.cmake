@@ -21,6 +21,19 @@ if(NOT __CUDNN_FRONTEND_PYTHON_INCLUDED)
       "time (pip install nanobind), or build with USE_CUDNN_FRONTEND_PYTHON=0.")
   endif()
 
+  # A free-threaded torch (the "t" wheels) needs a free-threaded extension: a
+  # module that does not declare it re-enables the GIL for the whole process.
+  execute_process(
+    COMMAND "${Python_EXECUTABLE}" -c
+      "import sysconfig; print(int(bool(sysconfig.get_config_var('Py_GIL_DISABLED'))))"
+    OUTPUT_VARIABLE _cudnn_frontend_gil_disabled
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(_cudnn_frontend_gil_disabled STREQUAL "1")
+    set(_cudnn_frontend_free_threaded ON)
+  else()
+    set(_cudnn_frontend_free_threaded OFF)
+  endif()
+
   # The extension loads libcudnn at run time (the one torch already loaded);
   # it needs the headers, and the frontend's cuDNN lookup also wants the
   # library directory.
@@ -47,6 +60,7 @@ if(NOT __CUDNN_FRONTEND_PYTHON_INCLUDED)
       -DCUDNN_FRONTEND_BUILD_TESTS=OFF
       -DCUDNN_FRONTEND_BUILD_PYTHON_BINDINGS=ON
       -DCUDNN_FRONTEND_PYTHON_NB_DOMAIN=torch_vendor_cudnn
+      -DCUDNN_FRONTEND_PYTHON_FREE_THREADED=${_cudnn_frontend_free_threaded}
       -DCUDNN_FRONTEND_FETCH_PYBINDS_IN_CMAKE=OFF
       -Dnanobind_DIR=${_cudnn_frontend_nanobind_dir}
     BUILD_COMMAND ${CMAKE_COMMAND} --build . --target _compiled_module
