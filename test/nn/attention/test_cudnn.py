@@ -4,6 +4,8 @@ import functools
 import importlib.machinery
 import importlib.util
 import itertools
+import json
+import subprocess
 import sys
 import types
 import unittest
@@ -25,7 +27,7 @@ from torch.testing._internal.common_utils import (
 
 _SHAPE = (2, 8, 256, 64)
 _NO_CUDNN_ATTENTION = "cuDNN attention unsupported"
-_PROVIDER = _cudnn._CUDNN_MODULE_PATH
+_PROVIDER = _cudnn._INSTALLED_MODULE_PATH
 
 
 @functools.cache
@@ -37,7 +39,7 @@ def _cudnn_python_available() -> bool:
     # does not use is_cudnn_sdp_python_available(), which reports that as
     # unavailable too.
     try:
-        _cudnn._check_frontend_version(_PROVIDER)
+        _cudnn._check_frontend_version(_cudnn._default_module_path())
     except ModuleNotFoundError as e:
         if e.name != "cudnn":
             raise
@@ -47,6 +49,11 @@ def _cudnn_python_available() -> bool:
     q = torch.empty(_SHAPE, device="cuda", dtype=torch.bfloat16)
     params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True, False)
     return torch.backends.cuda.can_use_cudnn_attention(params, False)
+
+
+def _provider():
+    """The provider module the switch serves from: vendored, else installed."""
+    return importlib.import_module(_cudnn._default_module_path())
 
 
 def _requires_cudnn_python(test):
@@ -146,6 +153,10 @@ def _use_provider(test, install, version=_cudnn._MIN_FRONTEND_VERSION):
     patcher = mock.patch.dict(sys.modules, {"cudnn": package, _PROVIDER: module})
     patcher.start()
     test.addCleanup(patcher.stop)
+    # Serve the stand-in even when torch has a vendored provider.
+    default = mock.patch.object(_cudnn, "_default_module_path", return_value=_PROVIDER)
+    default.start()
+    test.addCleanup(default.stop)
     saved = _cudnn._ACTIVE_HANDLE
     _cudnn._ACTIVE_HANDLE = None
 
@@ -328,7 +339,7 @@ class TestCuDNNPythonSDPA(TestCase):
     def test_selected_backend_serves_forward_and_backward(self, device):
         # Both implementations launch cuDNN kernels, so kernel names cannot tell
         # them apart; the provider's dispatch counter can.
-        import cudnn.torch as provider
+        provider = _provider()
 
         torch.manual_seed(0)
         q, k, v = (
@@ -363,7 +374,7 @@ class TestCuDNNPythonSDPA(TestCase):
 
     @_requires_cudnn_python
     def test_disable_restores_builtin_path(self, device):
-        import cudnn.torch as provider
+        provider = _provider()
 
         q = torch.randn(_SHAPE, device=device, dtype=torch.bfloat16)
         attention.enable_cudnn_sdp_python(True)
@@ -379,7 +390,7 @@ class TestCuDNNPythonSDPA(TestCase):
     def test_varlen_follows_the_selected_backend(self, device):
         # The provider serves the varlen calls that selected cuDNN and leaves
         # the ones that selected flash to torch.
-        import cudnn.torch as provider
+        provider = _provider()
 
         from torch.nn.attention.varlen import varlen_attn
 
@@ -412,7 +423,7 @@ class TestCuDNNPythonSDPA(TestCase):
 
     @_requires_cudnn_python
     def test_varlen_out_follows_the_selected_backend(self, device):
-        import cudnn.torch as provider
+        provider = _provider()
 
         from torch.nn.attention.varlen import varlen_attn, varlen_attn_out
 
@@ -442,7 +453,7 @@ class TestCuDNNPythonSDPA(TestCase):
         # The provider replaces the CUDA kernels but not the ATen meta
         # functions, which tracing uses; Inductor checks the provider's outputs
         # against the traced shapes and strides, forward and backward.
-        import cudnn.torch as provider
+        provider = _provider()
 
         torch.manual_seed(0)
         b, h, s, d = _SHAPE
@@ -477,7 +488,7 @@ class TestCuDNNPythonSDPA(TestCase):
     def test_outputs_match_the_aten_meta_function(self, device):
         # Every query layout: the provider's outputs must have the shapes,
         # strides and dtypes that the retained ATen meta function reports.
-        import cudnn.torch as provider
+        provider = _provider()
 
         op = torch.ops.aten._scaled_dot_product_cudnn_attention
         attention.enable_cudnn_sdp_python(True)
@@ -516,6 +527,57 @@ class TestCuDNNPythonSDPA(TestCase):
 
 
 instantiate_device_type_tests(TestCuDNNPythonSDPA, globals(), only_for="cuda")
+
+
+_VENDORED = "torch._vendor.cudnn_frontend"
+
+
+@unittest.skipUnless(
+    _cudnn._find(_cudnn._VENDORED_MODULE_PATH),
+    "torch built without the vendored provider",
+)
+class TestVendoredCuDNNPythonSDPA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_switch_serves_the_vendored_provider(self):
+        self.assertEqual(_cudnn._default_module_path(), _cudnn._VENDORED_MODULE_PATH)
+        self.assertTrue(attention.is_cudnn_sdp_python_available())
+
+    def test_vendored_copy_is_independent_of_an_installed_frontend(self):
+        # Run in a fresh interpreter: the copy must load, serve and register its
+        # ops without importing the cudnn package, and alongside it when one is
+        # installed (its own op namespace, nanobind domain and caches).
+        if not PLATFORM_SUPPORTS_CUDNN_ATTENTION:
+            raise unittest.SkipTest(_NO_CUDNN_ATTENTION)
+        script = f"""
+import importlib.util, json, sys
+import torch, torch.nn.functional as F
+from torch.nn.attention import enable_cudnn_sdp_python, sdpa_kernel, SDPBackend
+import {_VENDORED}.torch as vendored
+installed = importlib.util.find_spec("cudnn") is not None
+assert "cudnn" not in sys.modules
+if installed:
+    import cudnn, cudnn.torch  # loads next to the vendored copy
+enable_cudnn_sdp_python(True)
+torch.manual_seed(0)
+q, k, v = (torch.randn(*{list(_SHAPE)}, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+out.sum().backward()
+ref = F.scaled_dot_product_attention(*(t.detach().float() for t in (q, k, v)), is_causal=True)
+print(json.dumps({{"installed": installed, "calls": dict(vendored.calls),
+                   "err": (out.float() - ref).abs().max().item(),
+                   "grad": all(t.grad is not None and t.grad.isfinite().all().item() for t in (q, k, v))}}))
+"""
+        out = subprocess.check_output(
+            [sys.executable, "-c", script], text=True, stderr=subprocess.STDOUT
+        )
+        result = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(result["calls"].get("fwd"), 1)
+        self.assertEqual(result["calls"].get("bwd"), 1)
+        self.assertLess(result["err"], 2e-2)
+        self.assertTrue(result["grad"])
+
 
 if __name__ == "__main__":
     run_tests()

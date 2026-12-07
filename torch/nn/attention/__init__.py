@@ -234,9 +234,11 @@ def enable_cudnn_sdp_python(enabled: bool) -> None:
 
     Selects which implementation backs cuDNN scaled dot product attention: the
     cuDNN frontend Python API when True, or the built-in C++ implementation
-    when False. Enabling requires ``nvidia-cudnn-frontend>=1.32.3``. Its
-    ``cudnn.torch`` module is imported on the first enable and not before;
-    :func:`is_cudnn_sdp_python_available` imports only the ``cudnn`` package.
+    when False. Torch builds that include the frontend's provider (built with
+    ``USE_CUDNN_FRONTEND_PYTHON``) serve it from ``torch._vendor.cudnn_frontend``;
+    otherwise enabling requires ``nvidia-cudnn-frontend>=1.32.3``. The provider
+    module is imported on the first enable and not before;
+    :func:`is_cudnn_sdp_python_available` imports only its package.
 
     This chooses an *implementation*, so it is orthogonal to
     :func:`torch.backends.cuda.enable_cudnn_sdp`, which chooses whether the
