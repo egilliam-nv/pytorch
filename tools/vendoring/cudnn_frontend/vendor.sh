@@ -11,7 +11,9 @@
 #   tools/vendoring/cudnn_frontend/vendor.sh --check  # re-export into a tempdir and diff, no writes
 #
 # The frontend owns the exporter (scripts/export_vendored_subset.py). It copies
-# the modules reachable from cudnn.torch and renames, in the copy, the package
+# the modules reachable from cudnn.torch, plus all of cudnn.sdpa (the FROST
+# engines and kernel templates, which imports alone don't reach; they serve
+# only where the CuTe DSL runtime is installed), and renames, in the copy, the package
 # (cudnn -> torch._vendor.cudnn_frontend), the torch.library namespace
 # (cudnn -> torch_vendor_cudnn) and the on-disk cache directories, so the copy
 # can share a process with a pip-installed nvidia-cudnn-frontend. The
@@ -50,7 +52,8 @@ trap 'rm -rf "$WORK"' EXIT
     --root torch._vendor.cudnn_frontend \
     --op-namespace torch_vendor_cudnn \
     --cache-name torch_vendor_cudnn_frontend \
-    --entry cudnn.torch > "$WORK/export.json"
+    --entry cudnn.torch \
+    --follow cudnn.sdpa > "$WORK/export.json"
 
 RENDERED="$WORK/torch/_vendor/cudnn_frontend"
 cp "$FRONTEND/LICENSE.txt" "$RENDERED/LICENSE.txt"
