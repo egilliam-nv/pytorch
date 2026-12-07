@@ -521,6 +521,11 @@ if(BUILD_PYTHON AND NOT BUILD_LIBTORCH_WHL)
   endif()
 endif()
 
+# ---[ Native extension of torch._vendor.cudnn_frontend
+if(BUILD_PYTHON AND NOT BUILD_LIBTORCH_WHL AND USE_CUDNN_FRONTEND_PYTHON)
+  include(${PROJECT_SOURCE_DIR}/cmake/External/cudnn_frontend_python.cmake)
+endif()
+
 # Generate torch/version.py from the appropriate CMake cache variables.
 if(${CMAKE_BUILD_TYPE} STREQUAL "Debug")
   set(TORCH_VERSION_DEBUG 1)

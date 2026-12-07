@@ -1,0 +1,54 @@
+# Owner(s): ["module: cudnn"]
+# Reproducibility guard for the vendored cuDNN frontend SDPA provider
+# (torch/_vendor/cudnn_frontend).
+#
+# Re-exports the provider from the third_party/cudnn_frontend submodule with the
+# frontend's exporter and diffs the result against the committed tree. This
+# catches hand-edits to the vendored files and submodule bumps that were not
+# re-exported. Fix drift by re-running the script, not by editing the copy.
+#
+# Run it yourself (needs only git, bash and python3; no torch or GPU):
+#
+#   git submodule update --init third_party/cudnn_frontend
+#   tools/vendoring/cudnn_frontend/vendor.sh --check
+
+name: Vendored cuDNN frontend reproducibility
+
+on:
+  pull_request:
+    paths:
+      - torch/_vendor/cudnn_frontend/**
+      - tools/vendoring/cudnn_frontend/**
+      - third_party/cudnn_frontend
+      - .github/workflows/cudnn-frontend-vendor-reproducibility.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-ci:
+    if: github.repository_owner == 'pytorch'
+    uses: ./.github/workflows/_check-ci.yml
+
+  reproduce:
+    needs: check-ci
+    if: github.repository_owner == 'pytorch'
+    name: re-export and diff
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout pytorch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Checkout the cudnn_frontend submodule
+        run: git submodule update --init --depth 1 third_party/cudnn_frontend
+
+      - name: Re-export and assert no drift
+        run: tools/vendoring/cudnn_frontend/vendor.sh --check

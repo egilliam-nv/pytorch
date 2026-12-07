@@ -2,6 +2,8 @@
 
 [build-system]
 requires = [
+    # Builds the extension of torch._vendor.cudnn_frontend (USE_CUDNN_FRONTEND_PYTHON).
+    "nanobind>=3.0",
     "numpy",
     "packaging>=24.2",  # required by setuptools>=77 to validate PEP 639 license expressions
     "pyyaml",

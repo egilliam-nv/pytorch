@@ -45,6 +45,7 @@ project-excludes = [
   "torch/_inductor/kernel/vendored_templates/cutedsl/dense_blockscaled_gemm_persistent.py",
   "torch/_inductor/kernel/vendored_templates/flydsl/kernels/**",
   "torch/_vendor/quack/**",
+  "torch/_vendor/cudnn_frontend/**",
 ]
 ignore-missing-imports = [
     # XPU memory symbols not present for builds without XPU support
